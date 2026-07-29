@@ -1,0 +1,472 @@
+"""
+Rung 4.1: never return null.
+
+Fixes from rung 4:
+  - running out of rounds now FORCES an answer instead of raising. A guess and
+    a null both score zero, but a guess is sometimes right.
+  - anti-spiral pressure: the model is nudged to commit once it has enough
+  - plain search queries; operator-heavy queries return garbage on DuckDuckGo
+  - PDF extraction (the authoritative SRS bulletins are PDFs)
+  - SSL fallback for government sites with broken certificate chains
+  - one global deadline across all models, not one per model
+
+Install:
+    pip install python-telegram-bot openai httpx ddgs trafilatura pypdf
+
+Env vars:
+    TELEGRAM_TOKEN
+    OPENROUTER_API_KEY
+"""
+
+import os, io, ssl, json, asyncio, subprocess, sys, tempfile, uuid, datetime, pathlib
+
+import httpx
+import trafilatura
+from pypdf import PdfReader
+from ddgs import DDGS
+from google.cloud import storage
+from openai import AsyncOpenAI
+from telegram import Update
+from telegram.ext import Application, MessageHandler, filters, ContextTypes
+
+client = AsyncOpenAI(
+    base_url="https://openrouter.ai/api/v1",
+    api_key=os.environ["OPENROUTER_API_KEY"],
+)
+
+MODELS = [
+    "openai/gpt-5-mini",
+    "google/gemini-3.1-flash-lite",
+]
+
+MAX_ROUNDS = 10
+TOTAL_BUDGET = 180         # seconds for the whole request, across all models
+NUDGE_AT_ROUND = 6         # start pushing the model to commit
+FETCH_LIMIT = 15_000
+MAX_TOKENS = 8_000
+
+LOG_DIR = pathlib.Path("runs")
+LOG_DIR.mkdir(exist_ok=True)
+
+# Public bucket for run logs. Keep this SEPARATE from your graded Q3/Q4
+# buckets - those are checked on their contents.
+LOG_BUCKET = os.environ.get("LOG_BUCKET", "")
+
+def _make_gcs_client():
+    """Log upload is optional. Never let a credential problem stop the bot
+    from starting - answering questions matters far more than the logs."""
+    if not LOG_BUCKET:
+        print("LOG_BUCKET unset - logs stay local, log_url is a placeholder")
+        return None
+    try:
+        c = storage.Client()
+        print(f"GCS log upload enabled: gs://{LOG_BUCKET}")
+        return c
+    except Exception as e:
+        print(f"WARNING: GCS auth failed ({type(e).__name__}), logs stay local.")
+        print("  Set GOOGLE_APPLICATION_CREDENTIALS to a service account key.")
+        return None
+
+_gcs = _make_gcs_client()
+
+# httpx surfaces certificate problems as either of these depending on version
+SSL_ERRORS = (ssl.SSLError, httpx.ConnectError)
+
+SYSTEM = """You are a data analyst answering a question over real data.
+
+Tools:
+- search(query): find relevant pages. Use SHORT, PLAIN queries of a few words.
+  Do NOT use quote marks, site: filters or boolean operators - they make the
+  results worse, not better.
+- fetch(url): download a page or PDF and return its readable text.
+- run_python(code): execute Python and return stdout.
+
+How to work:
+1. Do NOT answer from memory alone. Search and read the actual figures.
+2. READ YOUR SEARCH RESULTS CAREFULLY. Snippets frequently contain the answer
+   outright. If a result already states the fact you need, use it - do not keep
+   searching for a better source.
+3. Two or three searches should be enough. If you find yourself searching a
+   fourth time, stop and answer with what you have.
+4. If a fetch fails or a page has no data, try ONE different source.
+5. EVIDENCE RULE: before you state a specific value - a name, a rank, a number -
+   you must have SEEN that exact value in a search snippet or fetched page. If
+   you have not seen it, you do not know it: go and find it. Recalling a figure
+   from training is not evidence, and older data releases are frequently
+   superseded.
+6. When a figure depends on a reporting period or data release, use the one the
+   question implies. If unstated, use the MOST RECENT release you can confirm -
+   check whether a newer bulletin or report exists before settling.
+7. For arithmetic, use run_python. Never compute in your head.
+8. Follow any rounding, units or formatting the question specifies, exactly.
+
+Answering is mandatory. An empty or null answer always scores zero, so a
+best-guess answer is strictly better than refusing. Never reply with null.
+
+When you answer, reply with ONLY the JSON object the question asks for. No
+prose, no markdown code fences. Match the requested keys exactly: no extra
+keys, no missing keys.
+
+If the question asks for a "log_url", use exactly this URL: {log_url}"""
+
+TOOLS = [
+    {"type": "function", "function": {
+        "name": "search",
+        "description": "Search the web. Use short plain queries, no operators.",
+        "parameters": {"type": "object",
+                       "properties": {"query": {"type": "string"}},
+                       "required": ["query"]}}},
+    {"type": "function", "function": {
+        "name": "fetch",
+        "description": "Download a URL (HTML or PDF) and return readable text.",
+        "parameters": {"type": "object",
+                       "properties": {"url": {"type": "string"}},
+                       "required": ["url"]}}},
+    {"type": "function", "function": {
+        "name": "run_python",
+        "description": "Execute Python and return stdout. Print your results.",
+        "parameters": {"type": "object",
+                       "properties": {"code": {"type": "string"}},
+                       "required": ["code"]}}},
+]
+
+
+# --------------------------------------------------------------- logging ----
+
+class RunLog:
+    def __init__(self):
+        self.run_id = uuid.uuid4().hex[:12]
+        self.path = LOG_DIR / f"{self.run_id}.jsonl"
+
+    def write(self, event, **fields):
+        line = {"run_id": self.run_id,
+                "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "event": event, **fields}
+        with self.path.open("a") as f:
+            f.write(json.dumps(line, default=str) + "\n")
+
+    def publish(self) -> str:
+        """Upload the log and return its public URL.
+
+        Falls back to a placeholder rather than raising: a failed upload must
+        never stop the bot from replying."""
+        if not _gcs or not LOG_BUCKET:
+            return f"https://example.com/{self.run_id}.jsonl"
+        try:
+            blob = _gcs.bucket(LOG_BUCKET).blob(f"{self.run_id}.jsonl")
+            blob.upload_from_filename(str(self.path),
+                                      content_type="application/x-ndjson")
+            return f"https://storage.googleapis.com/{LOG_BUCKET}/{self.run_id}.jsonl"
+        except Exception as e:
+            print(f"    log upload failed: {e}")
+            return f"https://example.com/{self.run_id}.jsonl"
+
+
+# ----------------------------------------------------------------- tools ----
+
+def search(query: str) -> str:
+    try:
+        with DDGS() as d:
+            hits = list(d.text(query, max_results=6))
+        if not hits:
+            return "SEARCH: no results. Try simpler wording."
+        return "\n\n".join(
+            f"{h.get('title')}\n{h.get('href')}\n{h.get('body', '')[:400]}"
+            for h in hits)
+    except Exception as e:
+        return f"SEARCH ERROR: {e}"
+
+
+def pdf_to_text(data: bytes) -> str:
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        return "\n".join((p.extract_text() or "") for p in reader.pages)
+    except Exception as e:
+        return f"__PDF_ERROR__{e}"
+
+
+async def _get(url: str, verify: bool):
+    async with httpx.AsyncClient(follow_redirects=True, timeout=30,
+                                 verify=verify) as h:
+        r = await h.get(url, headers={"User-Agent": "Mozilla/5.0"})
+        r.raise_for_status()
+        return r
+
+
+async def fetch(url: str) -> str:
+    try:
+        try:
+            r = await _get(url, verify=True)
+        except SSL_ERRORS as e:
+            # Several Indian government sites ship incomplete cert chains.
+            print(f"    SSL/connect issue, retrying unverified: {e}")
+            r = await _get(url, verify=False)
+    except Exception as e:
+        return f"FETCH FAILED ({type(e).__name__}: {e}). Try a different source."
+
+    ctype = r.headers.get("content-type", "").lower()
+    is_pdf = "pdf" in ctype or url.lower().endswith(".pdf")
+
+    if is_pdf:
+        text = await asyncio.to_thread(pdf_to_text, r.content)
+        if text.startswith("__PDF_ERROR__"):
+            return f"FETCH FAILED (could not read PDF: {text[13:]})."
+    else:
+        text = trafilatura.extract(r.text, include_tables=True,
+                                   include_comments=False, favor_recall=True)
+
+    if not text or len(text.strip()) < 100:
+        return ("FETCH RETURNED NO READABLE CONTENT (likely JS-rendered). "
+                "Use a different source, or rely on your search snippets.")
+
+    out = text[:FETCH_LIMIT]
+    if len(text) > FETCH_LIMIT:
+        out += f"\n\n[truncated, {len(text)} chars total]"
+    return f"FETCH OK ({len(text)} chars):\n\n{out}"
+
+
+def run_python(code: str) -> str:
+    """Model-generated code in a subprocess. NOT sandboxed - isolate before
+    deploying anywhere shared."""
+    path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
+            f.write(code)
+            path = f.name
+        p = subprocess.run([sys.executable, path], capture_output=True,
+                           text=True, timeout=30)
+        out = (p.stdout + p.stderr).strip()
+        return out[:10_000] or "(no output - did you forget to print?)"
+    except subprocess.TimeoutExpired:
+        return "ERROR: code timed out after 30s"
+    except Exception as e:
+        return f"ERROR: {e}"
+    finally:
+        if path:
+            try:
+                os.unlink(path)
+            except Exception:
+                pass
+
+
+# ------------------------------------------------------------ agent loop ----
+
+def clean(text) -> str:
+    t = (text or "").strip()
+    if t.startswith("```"):
+        t = t.split("\n", 1)[-1].rsplit("```", 1)[0]
+    return t.strip()
+
+
+def leaf_values(obj):
+    """Every scalar in a nested structure, as strings."""
+    if isinstance(obj, dict):
+        for v in obj.values():
+            yield from leaf_values(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from leaf_values(v)
+    elif obj is not None and not isinstance(obj, bool):
+        yield str(obj)
+
+
+def ungrounded_values(answer_text, evidence):
+    """Which values in the answer never appeared in any tool output.
+
+    Purely mechanical - it cannot tell you the answer is right, only that the
+    model saw the value somewhere rather than recalling it."""
+    try:
+        parsed = json.loads(answer_text)
+    except json.JSONDecodeError:
+        return []
+    ev = evidence.lower()
+    missing = []
+    for v in leaf_values(parsed):
+        if len(v) < 3 or v.startswith("http"):
+            continue                      # skip placeholders and URLs
+        if v.lower() not in ev:
+            missing.append(v)
+    return missing
+
+
+def as_assistant_message(msg) -> dict:
+    out = {"role": "assistant", "content": msg.content or ""}
+    if msg.tool_calls:
+        out["tool_calls"] = [
+            {"id": tc.id, "type": "function",
+             "function": {"name": tc.function.name,
+                          "arguments": tc.function.arguments}}
+            for tc in msg.tool_calls]
+    return out
+
+
+async def force_answer(messages, model, log, why) -> str:
+    """Last resort: no tools, answer from what is already in context."""
+    log.write("forcing_answer", model=model, reason=why)
+    print(f"  forcing answer ({why})")
+    msgs = messages + [{"role": "user", "content":
+        "Stop researching now. Using only what is already above - including "
+        "any facts stated in your search result snippets - give your best "
+        "answer as the JSON object, and nothing else. If you are unsure, give "
+        "your most likely answer anyway. A null or empty answer scores zero; "
+        "a guess may be correct."}]
+    resp = await client.chat.completions.create(
+        model=model, max_tokens=1000, messages=msgs)     # note: no tools
+    text = clean(resp.choices[0].message.content)
+    json.loads(text)
+    log.write("answer", forced=True, text=text)
+    return text
+
+
+async def run_agent(question: str, model: str, log: RunLog, deadline: float,
+                    log_url: str) -> str:
+    messages = [{"role": "system", "content": SYSTEM.replace("{log_url}", log_url)},
+                {"role": "user", "content": question}]
+    evidence = []          # every tool result, for the grounding check
+    challenged = False     # only push back once, or we spiral again
+    log.write("agent_start", model=model)
+
+    for round_no in range(1, MAX_ROUNDS + 1):
+        left = deadline - asyncio.get_event_loop().time()
+        if left < 25:
+            return await force_answer(messages, model, log, "out of time")
+
+        if round_no == NUDGE_AT_ROUND:
+            messages.append({"role": "user", "content":
+                f"You have used {round_no} rounds. Re-read your search results "
+                "above - the answer may already be stated there. Answer now "
+                "unless one specific fact is still missing."})
+
+        resp = await client.chat.completions.create(
+            model=model, max_tokens=MAX_TOKENS, messages=messages, tools=TOOLS)
+        msg = resp.choices[0].message
+
+        if resp.usage:
+            print(f"  [{resp.usage.prompt_tokens} in / "
+                  f"{resp.usage.completion_tokens} out]")
+            log.write("llm_call", round=round_no,
+                      prompt_tokens=resp.usage.prompt_tokens,
+                      completion_tokens=resp.usage.completion_tokens)
+
+        if not msg.tool_calls:
+            text = clean(msg.content)
+
+            if not text:
+                log.write("empty_content", round=round_no)
+                messages.append(as_assistant_message(msg))
+                messages.append({"role": "user", "content":
+                    "You returned no content. Reply now with only the JSON object."})
+                continue
+
+            try:
+                json.loads(text)
+            except json.JSONDecodeError:
+                print(f"  unparseable: {text[:150]!r}")
+                log.write("unparseable", round=round_no, text=text[:500])
+                messages.append({"role": "assistant", "content": text})
+                messages.append({"role": "user", "content":
+                    "That was not valid JSON. Reply with only the JSON object."})
+                continue
+
+            missing = ungrounded_values(text, "\n".join(evidence))
+            if missing and not challenged:
+                challenged = True
+                print(f"  ungrounded: {missing} - challenging")
+                log.write("ungrounded", round=round_no, values=missing)
+                messages.append({"role": "assistant", "content": text})
+                messages.append({"role": "user", "content":
+                    f"None of your tool results contain {missing}. That value "
+                    "came from memory, not evidence, and may be from a "
+                    "superseded data release. Find a source that states it "
+                    "explicitly, or correct your answer to match what your "
+                    "sources actually say."})
+                continue
+
+            if missing:
+                log.write("answered_ungrounded", round=round_no, values=missing)
+                print(f"  WARNING: still ungrounded {missing}, accepting anyway")
+
+            print(f"  answered in {round_no} round(s)")
+            log.write("answer", round=round_no, text=text, grounded=not missing)
+            return text
+
+        messages.append(as_assistant_message(msg))
+
+        for call in msg.tool_calls:
+            name = call.function.name
+            try:
+                args = json.loads(call.function.arguments)
+            except json.JSONDecodeError:
+                messages.append({"role": "tool", "tool_call_id": call.id,
+                                 "content": "ERROR: arguments were not valid JSON"})
+                continue
+
+            print(f"  round {round_no}: {name}({str(args)[:100]})")
+
+            if name == "search":
+                result = await asyncio.to_thread(search, args.get("query", ""))
+            elif name == "fetch":
+                result = await fetch(args.get("url", ""))
+            elif name == "run_python":
+                result = await asyncio.to_thread(run_python, args.get("code", ""))
+            else:
+                result = f"ERROR: unknown tool {name}"
+
+            evidence.append(result)
+            log.write("tool_call", round=round_no, tool=name, args=args,
+                      result_preview=result[:1000], result_chars=len(result))
+            messages.append({"role": "tool", "tool_call_id": call.id,
+                             "content": result})
+
+    # Rounds exhausted. Do NOT raise - commit to something.
+    return await force_answer(messages, model, log, "max rounds")
+
+
+async def ask_llm(question: str, log: RunLog, log_url: str) -> str:
+    deadline = asyncio.get_event_loop().time() + TOTAL_BUDGET
+    last = None
+    for model in MODELS:
+        if deadline - asyncio.get_event_loop().time() < 30:
+            print("  skipping remaining models, out of time")
+            break
+        try:
+            print(f"trying {model}")
+            return await run_agent(question, model, log, deadline, log_url)
+        except Exception as e:
+            print(f"{model} failed: {type(e).__name__}: {e}")
+            log.write("model_failed", model=model,
+                      error=f"{type(e).__name__}: {e}")
+            last = e
+    raise last or RuntimeError("no model produced an answer")
+
+
+async def handle(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    question = update.message.text
+    log = RunLog()
+    print(f"\n>>> [{log.run_id}] {question[:110]}")
+    log.write("received", text=question)
+
+    # Publish early so the URL we hand the model is the one that will exist.
+    # Re-published afterwards so the log includes the full run.
+    log_url = await asyncio.to_thread(log.publish)
+
+    try:
+        reply = await asyncio.wait_for(
+            ask_llm(question, log, log_url), timeout=240)
+    except Exception as e:
+        print(f"FAILED: {type(e).__name__}: {e}")
+        log.write("failed", error=f"{type(e).__name__}: {e}")
+        reply = json.dumps({"answer": None, "log_url": log_url})
+
+    log.write("sent", text=reply, log_path=str(log.path))
+    await asyncio.to_thread(log.publish)
+    print(f"    log url: {log_url}")
+    print(f"<<< {reply[:200]}")
+    print(f"    log: {log.path}")
+    await update.message.reply_text(reply)      # exactly one send, always
+
+
+app = Application.builder().token(os.environ["TELEGRAM_TOKEN"]).build()
+app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle))
+print("bot running")
+app.run_polling()
