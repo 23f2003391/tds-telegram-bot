@@ -1,21 +1,48 @@
 """
-Rung 4.1: never return null.
+Data-analyst Telegram bot.
 
-Fixes from rung 4:
-  - running out of rounds now FORCES an answer instead of raising. A guess and
-    a null both score zero, but a guess is sometimes right.
-  - anti-spiral pressure: the model is nudged to commit once it has enough
-  - plain search queries; operator-heavy queries return garbage on DuckDuckGo
-  - PDF extraction (the authoritative SRS bulletins are PDFs)
-  - SSL fallback for government sites with broken certificate chains
-  - one global deadline across all models, not one per model
+Receives a data-analysis question as a plain Telegram message, works out the
+answer with an LLM agent loop, and replies with exactly one JSON object in the
+shape the question asked for.
+
+Design rules, each learned from a failure:
+
+  ONE MESSAGE PER QUESTION. The grading harness captures the first inbound
+  message after each send. An acknowledgement or progress note would be graded
+  instead of the answer.
+
+  THE REPLY IS ONE JSON OBJECT. Parsed with json.loads on the raw text. No
+  prose, no markdown fences.
+
+  MIRROR THE REQUESTED SHAPE. Each question states the JSON shape it wants,
+  sometimes bare ({"state": ...}), sometimes an envelope ({"answer": ...,
+  "log_url": ...}). Reproduce it exactly; extra keys fail exact-match grading.
+
+  ALWAYS ANSWER. Running out of rounds or time triggers a tool-free final call
+  that forces a best guess. Placeholders ("Unknown", "N/A") are detected and
+  challenged, because they pass a null check and then score zero anyway.
+
+  GROUND THE ANSWER. Values are checked against the question text and every
+  tool result. A value that appears in neither was recalled from training, and
+  gets challenged once.
+
+  DON'T SPIRAL. After MAX_SEARCHES the search tool is removed from the list
+  sent to the model. Asking it to stop searching does not work; taking the
+  tool away does.
+
+  DEGRADE, NEVER CRASH. A GCS credential problem logs a warning and continues.
+  Only a missing Telegram token is fatal.
 
 Install:
-    pip install python-telegram-bot openai httpx ddgs trafilatura pypdf
+    pip install python-telegram-bot openai httpx ddgs trafilatura pypdf \
+                google-cloud-storage
 
 Env vars:
-    TELEGRAM_TOKEN
-    OPENROUTER_API_KEY
+    TELEGRAM_TOKEN                   required
+    OPENROUTER_API_KEY               required
+    LOG_BUCKET                       optional, public GCS bucket for run logs
+    GOOGLE_APPLICATION_CREDENTIALS   optional, path to a service account key
+    PORT                             set by Render; starts the health endpoint
 """
 
 import os, io, ssl, time, json, asyncio, subprocess, sys, tempfile, uuid, datetime, pathlib
@@ -32,7 +59,11 @@ from telegram.ext import Application, MessageHandler, filters, ContextTypes
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+
 class Health(BaseHTTPRequestHandler):
+    """Render's free tier only offers Web Services, which must bind $PORT or
+    fail their health check. This also gives the uptime monitor a target."""
+
     def _ok(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
@@ -47,6 +78,7 @@ class Health(BaseHTTPRequestHandler):
 
     def log_message(self, *a):
         pass
+
 
 def serve_health():
     port = int(os.environ.get("PORT", 8080))
@@ -81,15 +113,16 @@ MAX_SEARCHES = 4           # after this the search tool is withdrawn entirely
 # reply; between questions a whole wave of other students runs first.
 HISTORY_TTL = 600          # seconds before an earlier turn is forgotten
 HISTORY_TURNS = 6          # most recent turns kept
-FETCH_LIMIT = 15_000
+FETCH_LIMIT = 15_000       # characters of extracted text given to the model
 MAX_TOKENS = 8_000
 
 LOG_DIR = pathlib.Path("runs")
 LOG_DIR.mkdir(exist_ok=True)
 
-# Public bucket for run logs. Keep this SEPARATE from your graded Q3/Q4
-# buckets - those are checked on their contents.
+# Public bucket for run logs. Keep this SEPARATE from any graded bucket -
+# those are checked on their contents.
 LOG_BUCKET = os.environ.get("LOG_BUCKET", "")
+
 
 def _make_gcs_client():
     """Log upload is optional. Never let a credential problem stop the bot
@@ -105,6 +138,7 @@ def _make_gcs_client():
         print(f"WARNING: GCS auth failed ({type(e).__name__}), logs stay local.")
         print("  Set GOOGLE_APPLICATION_CREDENTIALS to a service account key.")
         return None
+
 
 _gcs = _make_gcs_client()
 
@@ -136,9 +170,16 @@ How to work:
 6. When a figure depends on a reporting period or data release, use the one the
    question implies. If unstated, use the MOST RECENT release you can confirm -
    check whether a newer bulletin or report exists before settling.
-7. State which data release or period your source covers. If it is not the newest, search once for a more recent edition before answering.
-8. For arithmetic, use run_python. Never compute in your head.
-9. Follow any rounding, units or formatting the question specifies, exactly.
+7. State which data release or period your source covers. If it is not the
+   newest, search once for a more recent edition before answering.
+8. SOURCE FIT: a question asking which item ranks highest or lowest needs a
+   source listing ALL of them. An article about one state cannot tell you that
+   state ranks lowest overall - it only tells you that state improved. Prefer
+   the official table or bulletin. If you have only single-subject articles,
+   pick the answer they collectively support, not the subject of whichever
+   article you happened to read last.
+9. For arithmetic, use run_python. Never compute in your head.
+10. Follow any rounding, units or formatting the question specifies, exactly.
 
 Answering is mandatory, and you are graded by EXACT MATCH. A refusal scores
 exactly the same as a wrong answer: zero. A guess can score full marks.
@@ -187,6 +228,8 @@ TOOLS = [
 # --------------------------------------------------------------- logging ----
 
 class RunLog:
+    """One JSONL file per received message: one JSON object per line."""
+
     def __init__(self):
         self.run_id = uuid.uuid4().hex[:12]
         self.path = LOG_DIR / f"{self.run_id}.jsonl"
@@ -251,7 +294,9 @@ async def fetch(url: str) -> str:
         try:
             r = await _get(url, verify=True)
         except SSL_ERRORS as e:
-            # Several Indian government sites ship incomplete cert chains.
+            # Several Indian government sites ship an incomplete certificate
+            # chain. Browsers fetch the missing intermediate automatically;
+            # Python does not. Safe here - we only read public statistics.
             print(f"    SSL/connect issue, retrying unverified: {e}")
             r = await _get(url, verify=False)
     except Exception as e:
@@ -342,7 +387,8 @@ def placeholder_values(answer_text):
 
 
 def ungrounded_values(answer_text, evidence):
-    """Which values in the answer never appeared in any tool output.
+    """Which values in the answer never appeared in the question or any tool
+    output.
 
     Purely mechanical - it cannot tell you the answer is right, only that the
     model saw the value somewhere rather than recalling it."""
@@ -354,13 +400,15 @@ def ungrounded_values(answer_text, evidence):
     missing = []
     for v in leaf_values(parsed):
         if len(v) < 3 or v.startswith("http"):
-            continue                      # skip placeholders and URLs
+            continue                      # skip tiny values and URLs
         if v.lower() not in ev:
             missing.append(v)
     return missing
 
 
 def as_assistant_message(msg) -> dict:
+    """Built by hand: model_dump() reshapes tool_calls differently per
+    provider, which silently breaks the loop when models are mixed."""
     out = {"role": "assistant", "content": msg.content or ""}
     if msg.tool_calls:
         out["tool_calls"] = [
@@ -403,6 +451,7 @@ async def run_agent(question: str, model: str, log: RunLog, deadline: float,
         messages.append({"role": "user", "content": turn["q"]})
         messages.append({"role": "assistant", "content": turn["a"]})
     messages.append({"role": "user", "content": question})
+
     # The question counts as evidence: values the user supplied are not
     # "recalled from training". Without this, a plain sort gets challenged.
     evidence = [question]
@@ -444,6 +493,7 @@ async def run_agent(question: str, model: str, log: RunLog, deadline: float,
                       prompt_tokens=resp.usage.prompt_tokens,
                       completion_tokens=resp.usage.completion_tokens)
 
+        # --- no tool calls: this should be the final answer ---
         if not msg.tool_calls:
             text = clean(msg.content)
 
@@ -498,6 +548,7 @@ async def run_agent(question: str, model: str, log: RunLog, deadline: float,
             log.write("answer", round=round_no, text=text, grounded=not missing)
             return text
 
+        # --- tool calls: run them and feed the results back ---
         messages.append(as_assistant_message(msg))
 
         for call in msg.tool_calls:
@@ -520,6 +571,10 @@ async def run_agent(question: str, model: str, log: RunLog, deadline: float,
                 result = await asyncio.to_thread(run_python, args.get("code", ""))
             else:
                 result = f"ERROR: unknown tool {name}"
+
+            # Show the outcome, not just the call. Without this a fetch that
+            # silently returned nothing looks identical to one that worked.
+            print(f"            -> {result.splitlines()[0][:80]}")
 
             evidence.append(result)
             log.write("tool_call", round=round_no, tool=name, args=args,
@@ -556,8 +611,8 @@ async def handle(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     print(f"\n>>> [{log.run_id}] {question[:110]}")
     log.write("received", text=question)
 
-    # Publish early so the URL we hand the model is the one that will exist.
-    # Re-published afterwards so the log includes the full run.
+    # Publish early so the URL we hand the model is one that already exists.
+    # Re-published afterwards so the file holds the complete run.
     log_url = await asyncio.to_thread(log.publish)
 
     # Expire stale turns so an unrelated earlier question cannot leak in.
@@ -583,7 +638,7 @@ async def handle(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await asyncio.to_thread(log.publish)
     print(f"    log url: {log_url}")
     print(f"<<< {reply[:200]}")
-    print(f"    log: {log.path}")
+
     await update.message.reply_text(reply)      # exactly one send, always
 
 
