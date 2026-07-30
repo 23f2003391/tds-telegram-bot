@@ -18,7 +18,7 @@ Env vars:
     OPENROUTER_API_KEY
 """
 
-import os, io, ssl, json, asyncio, subprocess, sys, tempfile, uuid, datetime, pathlib
+import os, io, ssl, time, json, asyncio, subprocess, sys, tempfile, uuid, datetime, pathlib
 
 import httpx
 import trafilatura
@@ -65,7 +65,14 @@ MODELS = [
 
 MAX_ROUNDS = 10
 TOTAL_BUDGET = 180         # seconds for the whole request, across all models
-NUDGE_AT_ROUND = 6         # start pushing the model to commit
+MAX_SEARCHES = 4           # after this the search tool is withdrawn entirely
+
+# Multi-turn context. The grader reuses ONE chat for every question and never
+# resets it, so history must expire or unrelated questions bleed together.
+# Within a multi-turn question the next message arrives seconds after our
+# reply; between questions a whole wave of other students runs first.
+HISTORY_TTL = 600          # seconds before an earlier turn is forgotten
+HISTORY_TURNS = 6          # most recent turns kept
 FETCH_LIMIT = 15_000
 MAX_TOKENS = 8_000
 
@@ -131,6 +138,11 @@ best-guess answer is strictly better than refusing. Never reply with null.
 When you answer, reply with ONLY the JSON object the question asks for. No
 prose, no markdown code fences. Match the requested keys exactly: no extra
 keys, no missing keys.
+
+Earlier turns of this conversation may appear above the current question.
+If the current question refers back to them ("that list", "the value you just
+computed"), use them. If it is self-contained, IGNORE them completely - they
+are probably from an unrelated earlier question.
 
 If the question asks for a "log_url", use exactly this URL: {log_url}"""
 
@@ -344,11 +356,17 @@ async def force_answer(messages, model, log, why) -> str:
 
 
 async def run_agent(question: str, model: str, log: RunLog, deadline: float,
-                    log_url: str) -> str:
-    messages = [{"role": "system", "content": SYSTEM.replace("{log_url}", log_url)},
-                {"role": "user", "content": question}]
+                    log_url: str, history=None) -> str:
+    messages = [{"role": "system",
+                 "content": SYSTEM.replace("{log_url}", log_url)}]
+    for turn in (history or []):
+        messages.append({"role": "user", "content": turn["q"]})
+        messages.append({"role": "assistant", "content": turn["a"]})
+    messages.append({"role": "user", "content": question})
     evidence = []          # every tool result, for the grounding check
     challenged = False     # only push back once, or we spiral again
+    searches = 0           # once this hits MAX_SEARCHES, search is withdrawn
+    withdrawn = False      # so the notice is appended exactly once
     log.write("agent_start", model=model)
 
     for round_no in range(1, MAX_ROUNDS + 1):
@@ -356,14 +374,24 @@ async def run_agent(question: str, model: str, log: RunLog, deadline: float,
         if left < 25:
             return await force_answer(messages, model, log, "out of time")
 
-        if round_no == NUDGE_AT_ROUND:
-            messages.append({"role": "user", "content":
-                f"You have used {round_no} rounds. Re-read your search results "
-                "above - the answer may already be stated there. Answer now "
-                "unless one specific fact is still missing."})
+        # Asking the model to stop searching does not work - it ignored the
+        # request five times in testing. Taking the tool away does. It can
+        # still fetch a URL it has already seen, or answer.
+        tools = TOOLS
+        if searches >= MAX_SEARCHES:
+            tools = [t for t in TOOLS if t["function"]["name"] != "search"]
+            if not withdrawn:
+                withdrawn = True
+                print(f"  search withdrawn after {searches} searches")
+                log.write("search_withdrawn", round=round_no, searches=searches)
+                messages.append({"role": "user", "content":
+                    f"You have searched {searches} times and the search tool is "
+                    "now unavailable. Re-read the results above - the answer is "
+                    "often stated outright in a snippet. Either fetch one "
+                    "specific URL you have already seen, or answer now."})
 
         resp = await client.chat.completions.create(
-            model=model, max_tokens=MAX_TOKENS, messages=messages, tools=TOOLS)
+            model=model, max_tokens=MAX_TOKENS, messages=messages, tools=tools)
         msg = resp.choices[0].message
 
         if resp.usage:
@@ -429,6 +457,7 @@ async def run_agent(question: str, model: str, log: RunLog, deadline: float,
             print(f"  round {round_no}: {name}({str(args)[:100]})")
 
             if name == "search":
+                searches += 1
                 result = await asyncio.to_thread(search, args.get("query", ""))
             elif name == "fetch":
                 result = await fetch(args.get("url", ""))
@@ -447,7 +476,7 @@ async def run_agent(question: str, model: str, log: RunLog, deadline: float,
     return await force_answer(messages, model, log, "max rounds")
 
 
-async def ask_llm(question: str, log: RunLog, log_url: str) -> str:
+async def ask_llm(question: str, log: RunLog, log_url: str, history=None) -> str:
     deadline = asyncio.get_event_loop().time() + TOTAL_BUDGET
     last = None
     for model in MODELS:
@@ -456,7 +485,8 @@ async def ask_llm(question: str, log: RunLog, log_url: str) -> str:
             break
         try:
             print(f"trying {model}")
-            return await run_agent(question, model, log, deadline, log_url)
+            return await run_agent(question, model, log, deadline, log_url,
+                                   history)
         except Exception as e:
             print(f"{model} failed: {type(e).__name__}: {e}")
             log.write("model_failed", model=model,
@@ -475,13 +505,24 @@ async def handle(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     # Re-published afterwards so the log includes the full run.
     log_url = await asyncio.to_thread(log.publish)
 
+    # Expire stale turns so an unrelated earlier question cannot leak in.
+    now = time.time()
+    store = ctx.chat_data.setdefault("history", [])
+    history = [t for t in store if now - t["ts"] < HISTORY_TTL][-HISTORY_TURNS:]
+    if history:
+        print(f"    carrying {len(history)} earlier turn(s)")
+    log.write("history", turns=len(history))
+
     try:
         reply = await asyncio.wait_for(
-            ask_llm(question, log, log_url), timeout=240)
+            ask_llm(question, log, log_url, history), timeout=240)
     except Exception as e:
         print(f"FAILED: {type(e).__name__}: {e}")
         log.write("failed", error=f"{type(e).__name__}: {e}")
         reply = json.dumps({"answer": None, "log_url": log_url})
+
+    store.append({"ts": now, "q": question, "a": reply})
+    del store[:-HISTORY_TURNS]
 
     log.write("sent", text=reply, log_path=str(log.path))
     await asyncio.to_thread(log.publish)
