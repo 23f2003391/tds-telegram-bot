@@ -454,7 +454,7 @@ async def run_agent(question: str, model: str, log: RunLog, deadline: float,
 
     # The question counts as evidence: values the user supplied are not
     # "recalled from training". Without this, a plain sort gets challenged.
-    evidence = [question]
+    evidence = [question] + [f"{t['q']} {t['a']}" for t in (history or [])]
     challenged = False     # only push back once, or we spiral again
     hedged = False         # ditto for placeholder answers
     searches = 0           # once this hits MAX_SEARCHES, search is withdrawn
