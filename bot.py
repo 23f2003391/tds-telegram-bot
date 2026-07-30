@@ -58,13 +58,19 @@ client = AsyncOpenAI(
     api_key=os.environ["OPENROUTER_API_KEY"],
 )
 
+# Frontier primary, different-provider fallback. At roughly 10k in / 1k out
+# per question this runs about $0.022 each - ~$2.25 for 100 questions.
+# Drop back to openai/gpt-5-mini ($0.0045) if the budget ever gets tight.
 MODELS = [
-    "openai/gpt-5-mini",
-    "google/gemini-3.5-flash-lite",
+    "openai/gpt-5.1",                 # $1.25 in / $10.00 out per 1M
+    "anthropic/claude-haiku-4.5",     # $1.00 in / $5.00 out
 ]
 
 MAX_ROUNDS = 10
-TOTAL_BUDGET = 180         # seconds for the whole request, across all models
+# The harness allows 300s for the WHOLE exchange. On Render a cold start can
+# eat 30-60s of that before we even see the message, so leave real headroom -
+# a timeout scores zero, while finishing early costs nothing.
+TOTAL_BUDGET = 210         # seconds for the whole request, across all models
 MAX_SEARCHES = 4           # after this the search tool is withdrawn entirely
 
 # Multi-turn context. The grader reuses ONE chat for every question and never
