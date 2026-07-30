@@ -33,12 +33,19 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 class Health(BaseHTTPRequestHandler):
-    def do_GET(self):
+    def _ok(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.end_headers()
+
+    def do_HEAD(self):        # uptime monitors often probe with HEAD
+        self._ok()
+
+    def do_GET(self):
+        self._ok()
         self.wfile.write(b"ok")
-    def log_message(self, *a):        # don't spam the deploy logs
+
+    def log_message(self, *a):
         pass
 
 def serve_health():
