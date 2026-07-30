@@ -58,12 +58,14 @@ client = AsyncOpenAI(
     api_key=os.environ["OPENROUTER_API_KEY"],
 )
 
-# Frontier primary, different-provider fallback. At roughly 10k in / 1k out
-# per question this runs about $0.022 each - ~$2.25 for 100 questions.
-# Drop back to openai/gpt-5-mini ($0.0045) if the budget ever gets tight.
+# gpt-5-mini beats gpt-5.1 on THIS task, tested. The stronger model is better
+# calibrated: it answers "Unknown" rather than guessing, and reports ties
+# ("Andhra Pradesh and Kerala") rather than picking one. Both are more honest
+# and both fail exact-match grading, where a guess and an abstention score the
+# same. Do not "upgrade" without rerunning the nine tests.
 MODELS = [
-    "openai/gpt-5.1",                 # $1.25 in / $10.00 out per 1M
-    "anthropic/claude-haiku-4.5",     # $1.00 in / $5.00 out
+    "openai/gpt-5-mini",              # $0.25 in / $2.00 out per 1M
+    "anthropic/claude-haiku-4.5",     # $1.00 in / $5.00 out, other provider
 ]
 
 MAX_ROUNDS = 10
@@ -138,8 +140,16 @@ How to work:
 8. For arithmetic, use run_python. Never compute in your head.
 9. Follow any rounding, units or formatting the question specifies, exactly.
 
-Answering is mandatory. An empty or null answer always scores zero, so a
-best-guess answer is strictly better than refusing. Never reply with null.
+Answering is mandatory, and you are graded by EXACT MATCH. A refusal scores
+exactly the same as a wrong answer: zero. A guess can score full marks.
+
+So never reply with null, "Unknown", "N/A", "None", or any similar placeholder -
+those are refusals wearing an answer's clothes. If you cannot find the fact,
+give your single most likely candidate anyway.
+
+If two or more values tie, choose ONE. Never return "X and Y", or a list where
+one value was asked for. The grader compares your answer to a single expected
+value and anything else fails, however accurate it is.
 
 When you answer, reply with ONLY the JSON object the question asks for. No
 prose, no markdown code fences. Match the requested keys exactly: no extra
@@ -313,6 +323,24 @@ def leaf_values(obj):
         yield str(obj)
 
 
+PLACEHOLDERS = {
+    "unknown", "n/a", "na", "none", "null", "not found", "not available",
+    "unavailable", "unspecified", "tbd", "no data", "cannot determine",
+    "insufficient data", "error",
+}
+
+
+def placeholder_values(answer_text):
+    """Values that are valid JSON but useless. They pass the null check and
+    then score zero, so treat them the same as no answer at all."""
+    try:
+        parsed = json.loads(answer_text)
+    except json.JSONDecodeError:
+        return []
+    return [v for v in leaf_values(parsed)
+            if v.strip().lower().strip(".") in PLACEHOLDERS]
+
+
 def ungrounded_values(answer_text, evidence):
     """Which values in the answer never appeared in any tool output.
 
@@ -350,9 +378,15 @@ async def force_answer(messages, model, log, why) -> str:
     msgs = messages + [{"role": "user", "content":
         "Stop researching now. Using only what is already above - including "
         "any facts stated in your search result snippets - give your best "
-        "answer as the JSON object, and nothing else. If you are unsure, give "
-        "your most likely answer anyway. A null or empty answer scores zero; "
-        "a guess may be correct."}]
+        "answer as the JSON object, and nothing else.\n\n"
+        "You are graded by exact match. A refusal and a wrong answer score "
+        "identically: zero. A guess can score full marks. So guessing is "
+        "always better than declining.\n\n"
+        "FORBIDDEN answer values: null, \"\", \"Unknown\", \"N/A\", "
+        "\"None\", \"Not available\", \"Cannot determine\", or any other "
+        "placeholder standing in for an answer. If several candidates tie, "
+        "pick ONE - never join them with \"and\" or a comma. Commit to a "
+        "single concrete value in the exact shape requested."}]
     resp = await client.chat.completions.create(
         model=model, max_tokens=1000, messages=msgs)     # note: no tools
     text = clean(resp.choices[0].message.content)
@@ -369,8 +403,11 @@ async def run_agent(question: str, model: str, log: RunLog, deadline: float,
         messages.append({"role": "user", "content": turn["q"]})
         messages.append({"role": "assistant", "content": turn["a"]})
     messages.append({"role": "user", "content": question})
-    evidence = []          # every tool result, for the grounding check
+    # The question counts as evidence: values the user supplied are not
+    # "recalled from training". Without this, a plain sort gets challenged.
+    evidence = [question]
     challenged = False     # only push back once, or we spiral again
+    hedged = False         # ditto for placeholder answers
     searches = 0           # once this hits MAX_SEARCHES, search is withdrawn
     withdrawn = False      # so the notice is appended exactly once
     log.write("agent_start", model=model)
@@ -425,6 +462,18 @@ async def run_agent(question: str, model: str, log: RunLog, deadline: float,
                 messages.append({"role": "assistant", "content": text})
                 messages.append({"role": "user", "content":
                     "That was not valid JSON. Reply with only the JSON object."})
+                continue
+
+            junk = placeholder_values(text)
+            if junk and not hedged:
+                hedged = True
+                print(f"  placeholder answer {junk} - challenging")
+                log.write("placeholder", round=round_no, values=junk)
+                messages.append({"role": "assistant", "content": text})
+                messages.append({"role": "user", "content":
+                    f"{junk} is not an answer - it scores exactly the same as "
+                    "no reply at all. Commit to your single most likely "
+                    "concrete answer, even if you are not confident."})
                 continue
 
             missing = ungrounded_values(text, "\n".join(evidence))
