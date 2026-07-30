@@ -29,6 +29,23 @@ from openai import AsyncOpenAI
 from telegram import Update
 from telegram.ext import Application, MessageHandler, filters, ContextTypes
 
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Health(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"ok")
+    def log_message(self, *a):        # don't spam the deploy logs
+        pass
+
+def serve_health():
+    port = int(os.environ.get("PORT", 8080))
+    HTTPServer(("0.0.0.0", port), Health).serve_forever()
+
+
 client = AsyncOpenAI(
     base_url="https://openrouter.ai/api/v1",
     api_key=os.environ["OPENROUTER_API_KEY"],
@@ -36,7 +53,7 @@ client = AsyncOpenAI(
 
 MODELS = [
     "openai/gpt-5-mini",
-    "google/gemini-3.1-flash-lite",
+    "google/gemini-3.5-flash-lite",
 ]
 
 MAX_ROUNDS = 10
@@ -469,4 +486,9 @@ async def handle(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 app = Application.builder().token(os.environ["TELEGRAM_TOKEN"]).build()
 app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle))
 print("bot running")
+
+if os.environ.get("PORT"):
+    threading.Thread(target=serve_health, daemon=True).start()
+    print(f"health endpoint on :{os.environ['PORT']}")
+
 app.run_polling()
