@@ -114,8 +114,9 @@ How to work:
 6. When a figure depends on a reporting period or data release, use the one the
    question implies. If unstated, use the MOST RECENT release you can confirm -
    check whether a newer bulletin or report exists before settling.
-7. For arithmetic, use run_python. Never compute in your head.
-8. Follow any rounding, units or formatting the question specifies, exactly.
+7. State which data release or period your source covers. If it is not the newest, search once for a more recent edition before answering.
+8. For arithmetic, use run_python. Never compute in your head.
+9. Follow any rounding, units or formatting the question specifies, exactly.
 
 Answering is mandatory. An empty or null answer always scores zero, so a
 best-guess answer is strictly better than refusing. Never reply with null.
